@@ -1,7 +1,7 @@
 """
 curl_cffi sidecar — FastAPI service providing TLS-impersonating HTTP fetches.
 
-VERSION: 1.8.0  (curl_cffi 0.17.0; chrome151_macos and firefox153)
+VERSION: 1.9.0  (curl_cffi 0.17.1; offers chrome154 and firefox160)
 
 The sidecar's sole responsibility is low-level network execution:
   - Running each fetch in its own curl_cffi session with a browser-matching
@@ -75,6 +75,23 @@ KEY FIX (aging browser versions, v1.8.0):
   replaces firefox147: FT 20/20 vs 1/20, Forbes 17/20 vs 0/20, phys.org 14/20
   vs 6/20; firefox155 matched it except on phys.org (2/20). On 33 other trend
   routes every profile passed every round. chrome151_macos is the fallback.
+
+NEW (curl_cffi 0.17.1 targets, v1.9.0):
+  curl_cffi 0.17.1 adds chrome154 and firefox160; both are offered. Since
+  2026-12-04 the Forbes list's DataDome refuses chrome151_macos's Chrome/151
+  User-Agent (0/113 in production) and passes chrome154 (12/12 on the same
+  exits). But chrome154 sends chrome152's handshake (JA4
+  t13d1517h2_8daaf6152771_cb7bf5808d99), and firefox160 sends firefox155's
+  (t13d1517h2_8daaf6152771_3cbfd9057e0d). Paired on the same DataImpulse
+  exits, with 12 rounds per host and every profile once per round:
+    www.ft.com     chrome154 3/12 vs chrome151_macos 9/12, firefox160 0/12 vs firefox153 12/12
+    www.wsj.com    chrome154 0/12 vs chrome151_macos 9/12, firefox160 10/12 vs 9/12
+    phys.org       firefox160 3/12 vs firefox153 10/12
+    politico.com   firefox160 2/12 vs firefox153 11/12
+  The other ~40 trend routes passed alike on all four. The profiles already
+  in use send the same JA4 on 0.17.1 as on 0.17.0. chrome146, chrome150 and
+  firefox147 are no longer candidates: no request has named them since
+  2026-11-07. chrome151_macos stays the fallback.
 
 KEY FIX (profile probe, v1.1.0):
   Previously SUPPORTED_IMPERSONATE_PROFILES was a hand-maintained frozenset
@@ -227,17 +244,14 @@ log = logging.getLogger(__name__)
 #            probe has been erroring on it for multiple releases.
 #
 # "firefox144" was removed: it was never present in any curl_cffi release.
-# "firefox147" is probed: it was added with HTTP/3 fingerprints in v0.15.0;
-#              the probe determines whether it is also valid for HTTP/1.1 and
-#              HTTP/2 fetches on the installed version.
-# "chrome150" and "firefox147" stay until every news-scraper instance has
-#              moved to "chrome151_macos" and "firefox153"; see v1.8.0 above.
+# "chrome154" and "firefox160" are offered for news-scraper's BrowserProfile
+#              to adopt; "chrome151_macos" and "firefox153" stay while it
+#              asks for them. See v1.9.0 above.
 _PROFILE_CANDIDATES: frozenset[str] = frozenset({
+    "chrome154",
     "chrome151_macos",
-    "chrome150",
-    "chrome146",
+    "firefox160",
     "firefox153",
-    "firefox147",
     "safari2601",
     "safari260",
 })
