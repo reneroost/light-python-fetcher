@@ -164,16 +164,25 @@ NEW (fingerprint probe, v1.3.0):
   Manual trigger: GET /api/v1/fingerprint-probe returns the most recent
   probe result set without waiting for the next scheduled run.
 
-KEY FIX (TLS extension order randomisation, v1.2.0):
-  AsyncSession is now constructed with extra_fp={"tls_permute_extensions": True}.
-  Modern Chrome randomises ClientHello extension order per connection; a
-  static extension sequence across all requests from the same session is
-  itself a fingerprint that JA3 (and partial JA4) inspection can flag.
-  tls_permute_extensions instructs curl_cffi's underlying BoringSSL build
-  to shuffle the extension list on each new TLS handshake, matching
-  Chrome's actual per-connection behaviour. This does not affect the JA4
-  hash (JA4 sorts extensions before hashing) but eliminates the static
-  ordering signal visible in raw ClientHello inspection and in JA3.
+TLS extension order randomisation (v1.2.0, measured 2026-12-26):
+  Every session sets tls_permute_extensions, which shuffles the ClientHello
+  extensions on each handshake. Chrome does that, and its profiles do it
+  without the option. Safari and Firefox keep one order, and so do their
+  profiles, so there the option makes a handshake no browser sends. For
+  Firefox it also makes the padding extension come and go, so the probe shows
+  two JA4s for one profile. That is not a library change.
+
+  KEEP IT, and the two header oddities below, unless a paired test on the same
+  proxy exits says otherwise. Matching the real browsers made things worse:
+    safari260 in Safari's fixed order    thehill.com       0/20 against 7/20
+    firefox153 with a page load's        www.ft.com        1/10 against 10/10
+    headers                              www.politico.com  0/10 against 10/10
+  On the other hosts tested (Forbes, WSJ, phys.org, Japan Times, NYT, ERR, DW,
+  Toronto Star) nothing changed. The likely reason is that the protection knows
+  curl_cffi's own exact fingerprints.
+  The header oddities: Safari gets Sec-Fetch-User, which no Safari sends
+  (WebKit bug 247697), and curl_cffi recorded firefox153's headers from a
+  script's request (Priority u=4, no Upgrade-Insecure-Requests).
 
 NEW (post-quantum key-share assertion, v1.4.0):
   As of early 2026, Chrome, Firefox, and Safari send a hybrid post-quantum
@@ -495,10 +504,9 @@ def _new_session(profile: str) -> AsyncSession:
     a session without replaying one exit's cookies on another — and a pool that
     can never hit only holds finished sessions in memory (see KEY FIX v1.5.0).
 
-    extra_fp tls_permute_extensions: shuffle the ClientHello extension list on
-    every new TLS handshake. Modern Chrome randomises extension order per
-    connection; a static sequence is itself a fingerprint visible in raw
-    ClientHello inspection and in JA3.
+    tls_permute_extensions shuffles the ClientHello extensions, on Safari and
+    Firefox too, which do not. Removing it there cost fetches: see "TLS
+    extension order randomisation" above.
     """
     return AsyncSession(
         impersonate=profile,
