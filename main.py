@@ -23,6 +23,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from enum import Enum
+from urllib.parse import urlsplit
 
 import curl_cffi
 import uvicorn
@@ -142,6 +143,9 @@ class CurlCffiFetchRequest(BaseModel):
     # The Accept-Language value, for the country of the proxy's exit.
     locale:        str          = Field(default="en-US,en;q=0.9")
     referrer_hint: ReferrerHint = Field(default=ReferrerHint.DIRECT)
+    # Sent as it is in a POST, which then goes out as the call of the site's own
+    # page: referrer_hint does not apply. Without it the fetch is a GET.
+    json_body:     str | None   = Field(default=None, min_length=1)
 
 
 class CurlCffiFetchResponse(BaseModel):
@@ -218,6 +222,27 @@ def _contextual_headers(locale: str, hint: ReferrerHint) -> dict[str, str]:
     return headers
 
 
+def _api_call_headers(locale: str, url: str) -> dict[str, str | None]:
+    """
+    The headers of a POST that the site's own page would send with fetch(). None
+    takes out a header the profile has for a page load.
+    """
+    address = urlsplit(url)
+    origin = f"{address.scheme}://{address.netloc}"
+    return {
+        "Accept":                    "application/json",
+        "Accept-Language":           locale,
+        "Content-Type":              "application/json",
+        "Origin":                    origin,
+        "Referer":                   origin + "/",
+        "Sec-Fetch-Site":            "same-origin",
+        "Sec-Fetch-Mode":            "cors",
+        "Sec-Fetch-Dest":            "empty",
+        "Sec-Fetch-User":            None,
+        "Upgrade-Insecure-Requests": None,
+    }
+
+
 def _resolve_profile(requested: str) -> str:
     """The requested profile; the fallback for one that is not offered; any, if curl_cffi lacks the fallback too."""
     offered = SUPPORTED_IMPERSONATE_PROFILES
@@ -245,8 +270,13 @@ def _in_curls_words(exc: RequestException) -> str:
 
 @app.post("/api/v1/fetch", response_model=CurlCffiFetchResponse)
 async def execute_fetch(request_dto: CurlCffiFetchRequest) -> CurlCffiFetchResponse:
-    active_profile  = _resolve_profile(request_dto.impersonate)
-    context_headers = _contextual_headers(request_dto.locale, request_dto.referrer_hint)
+    active_profile = _resolve_profile(request_dto.impersonate)
+    if request_dto.json_body is None:
+        method, body = "GET", None
+        headers = _contextual_headers(request_dto.locale, request_dto.referrer_hint)
+    else:
+        method, body = "POST", request_dto.json_body.encode()
+        headers = _api_call_headers(request_dto.locale, request_dto.url)
 
     proxies = (
         {"https": request_dto.proxy_url, "http": request_dto.proxy_url}
@@ -256,9 +286,11 @@ async def execute_fetch(request_dto: CurlCffiFetchRequest) -> CurlCffiFetchRespo
 
     async with _new_session(active_profile) as session:
         try:
-            response = await session.get(
+            response = await session.request(
+                method,
                 request_dto.url,
-                headers=context_headers,
+                data=body,
+                headers=headers,
                 proxies=proxies,
                 timeout=request_dto.timeout,
                 allow_redirects=True,

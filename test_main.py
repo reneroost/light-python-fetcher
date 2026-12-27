@@ -43,6 +43,12 @@ class Site(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # (address asked for, headers as sent), oldest first.
     seen: list[tuple[str, list[tuple[str, str]]]] = []
+    # The bodies of the POSTs, oldest first.
+    posted: list[bytes] = []
+
+    def do_POST(self) -> None:
+        Site.posted.append(self.rfile.read(int(self.headers["Content-Length"])))
+        self.do_GET()
 
     def do_GET(self) -> None:
         Site.seen.append((self.path, self.headers.items()))
@@ -137,6 +143,7 @@ class SidecarTest(unittest.TestCase):
 
     def setUp(self) -> None:
         Site.seen.clear()
+        Site.posted.clear()
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -219,6 +226,7 @@ class SidecarTest(unittest.TestCase):
     def test_what_the_model_does_not_know_is_refused(self):
         self.assertEqual(422, self.refusal(timeout_seconds=10))
         self.assertEqual(422, self.refusal(referrer_hint="facebook"))
+        self.assertEqual(422, self.refusal(json_body=""))
         self.assertEqual([], Site.seen)
 
     def test_the_proxy_is_used(self):
@@ -244,17 +252,45 @@ class SidecarTest(unittest.TestCase):
             with self.subTest(hint):
                 Site.seen.clear()
                 self.fetch("/page", impersonate="firefox153", referrer_hint=hint)
-                [(_, headers)] = Site.seen
+                self.assertSent({
+                    "referer": referrer,
+                    "sec-fetch-site": "cross-site" if referrer else "none",
+                    "sec-fetch-mode": "navigate",
+                    "sec-fetch-user": "?1",
+                    "sec-fetch-dest": "document",
+                    "accept-language": "et-EE,et;q=0.9",
+                    "content-type": None,
+                    "origin": None,
+                })
+        self.assertEqual([], Site.posted)
 
-                def sent(name: str) -> list[str]:
-                    return [value for key, value in headers if key.lower() == name]
+    def test_a_json_body_is_posted_as_the_sites_own_page_would(self):
+        body = '{"query":"{ uudised(piirkond: \\"Õismäe\\") }"}'
+        for profile in PROFILES:
+            with self.subTest(profile):
+                self.setUp()
+                result = self.fetch("/page", impersonate=profile, referrer_hint="google_search", json_body=body)
+                self.assertEqual((200, PAGE), (result["status_code"], result["html"]))
+                self.assertEqual([body.encode()], Site.posted)
+                self.assertSent({
+                    "content-type": "application/json",
+                    "accept": "application/json",
+                    "origin": self.site,
+                    "referer": self.site + "/",
+                    "sec-fetch-site": "same-origin",
+                    "sec-fetch-mode": "cors",
+                    "sec-fetch-dest": "empty",
+                    "sec-fetch-user": None,
+                    "upgrade-insecure-requests": None,
+                    "accept-language": "et-EE,et;q=0.9",
+                })
 
-                self.assertEqual([referrer] if referrer else [], sent("referer"))
-                self.assertEqual(["cross-site" if referrer else "none"], sent("sec-fetch-site"))
-                self.assertEqual(["navigate"], sent("sec-fetch-mode"))
-                self.assertEqual(["?1"], sent("sec-fetch-user"))
-                self.assertEqual(["document"], sent("sec-fetch-dest"))
-                self.assertEqual(["et-EE,et;q=0.9"], sent("accept-language"))
+    def assertSent(self, expected: dict[str, str | None]) -> None:
+        """The one request the site saw carried these headers once each, and none where None is expected."""
+        [(_, headers)] = Site.seen
+        for name, value in expected.items():
+            sent = [v for key, v in headers if key.lower() == name]
+            self.assertEqual([] if value is None else [value], sent, name)
 
     # ── Profiles ──────────────────────────────────────────────────────────────
 
