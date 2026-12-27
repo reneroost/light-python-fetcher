@@ -228,6 +228,7 @@ from enum import Enum
 from urllib.parse import urlparse
 
 import uvicorn
+from curl_cffi import CurlECode, CurlOpt
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException, Timeout
 from fastapi import FastAPI
@@ -454,6 +455,13 @@ class CurlCffiFetchResponse(BaseModel):
     html:        str | None = None
     final_url:   str | None = None
     status_code: int
+    # Why a fetch without an answer failed, where the Java side must know. Java
+    # retries a 502; the only value yet is ERROR_TOO_LARGE, which it must not.
+    error:       str | None = None
+
+
+# Must match SidecarClient.ERROR_TOO_LARGE in the Java codebase.
+ERROR_TOO_LARGE: str = "too_large"
 
 
 # ── ReferrerHint ──────────────────────────────────────────────────────────────
@@ -495,6 +503,14 @@ _SEC_FETCH_SITE: dict[ReferrerHint, str] = {
 
 # ── Sessions ──────────────────────────────────────────────────────────────────
 
+# The largest page read, in unpacked bytes. Without it a 1.2 MB gzip page that
+# unpacks to 1.5 GB got both workers killed at the unit's MemoryMax. libcurl
+# 8.23.0 stops declared, chunked, gzip, br and zstd bodies alike. Java refuses an
+# answer over 16 MB too (scraper.outbound.max-document-bytes), so nothing it
+# would accept is lost.
+MAX_PAGE_BYTES: int = 16 * 1024 * 1024
+
+
 def _new_session(profile: str) -> AsyncSession:
     """
     A session for one fetch, to be closed when the fetch ends.
@@ -511,6 +527,7 @@ def _new_session(profile: str) -> AsyncSession:
     return AsyncSession(
         impersonate=profile,
         extra_fp={"tls_permute_extensions": True},
+        curl_options={CurlOpt.MAXFILESIZE_LARGE: MAX_PAGE_BYTES},
     )
 
 
@@ -909,7 +926,13 @@ async def execute_fetch(request_dto: CurlCffiFetchRequest) -> CurlCffiFetchRespo
                 "fetch ERR  profile=%-10s url=%s  error=%s",
                 active_profile, request_dto.url, exc,
             )
-            return CurlCffiFetchResponse(html=None, final_url=None, status_code=502)
+            too_large = exc.code == CurlECode.FILESIZE_EXCEEDED
+            return CurlCffiFetchResponse(
+                html=None,
+                final_url=None,
+                status_code=502,
+                error=ERROR_TOO_LARGE if too_large else None,
+            )
 
         except Exception as exc:
             # Unexpected — not a curl_cffi transport error. Full traceback warranted.
