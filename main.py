@@ -527,7 +527,12 @@ def _new_session(profile: str) -> AsyncSession:
     return AsyncSession(
         impersonate=profile,
         extra_fp={"tls_permute_extensions": True},
-        curl_options={CurlOpt.MAXFILESIZE_LARGE: MAX_PAGE_BYTES},
+        curl_options={
+            CurlOpt.MAXFILESIZE_LARGE: MAX_PAGE_BYTES,
+            # libcurl also opens file:// and other schemes unless told not to.
+            CurlOpt.PROTOCOLS_STR: "http,https",
+            CurlOpt.REDIR_PROTOCOLS_STR: "http,https",
+        },
     )
 
 
