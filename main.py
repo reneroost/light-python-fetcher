@@ -454,9 +454,10 @@ class CurlCffiFetchRequest(BaseModel):
 class CurlCffiFetchResponse(BaseModel):
     html:        str | None = None
     final_url:   str | None = None
+    # The site's status; 0 when no answer of it arrived.
     status_code: int
-    # Why a fetch without an answer failed, where the Java side must know. Java
-    # retries a 502; the only value yet is ERROR_TOO_LARGE, which it must not.
+    # Why there is no answer, in curl's words, for the Java log. Java acts on one
+    # value alone: it retries everything but ERROR_TOO_LARGE.
     error:       str | None = None
 
 
@@ -872,6 +873,19 @@ def _resolve_profile(requested: str) -> str:
     return available
 
 
+def _no_answer(error: str) -> CurlCffiFetchResponse:
+    """
+    A result and not an HTTP error: the sidecar is up, and Java's circuit breaker
+    must not count this against it.
+    """
+    return CurlCffiFetchResponse(status_code=0, error=error)
+
+
+def _in_curls_words(exc: RequestException) -> str:
+    """The message without curl_cffi's lead-in and its pointer to the manual."""
+    return str(exc).removeprefix("Failed to perform, ").split(" See https://curl.se/", 1)[0]
+
+
 # ── Endpoint ──────────────────────────────────────────────────────────────────
 
 @app.post("/api/v1/fetch", response_model=CurlCffiFetchResponse)
@@ -915,14 +929,14 @@ async def execute_fetch(request_dto: CurlCffiFetchRequest) -> CurlCffiFetchRespo
                 status_code=response.status_code,
             )
 
-        except Timeout:
+        except Timeout as exc:
             # Transient: proxy routing delay or target slow to respond.
             # The Java retry layer handles this — no traceback needed at this level.
             log.warning(
                 "fetch TIMEOUT  profile=%-10s url=%s",
                 active_profile, request_dto.url,
             )
-            return CurlCffiFetchResponse(html=None, final_url=None, status_code=502)
+            return _no_answer(_in_curls_words(exc))
 
         except RequestException as exc:
             # Known curl_cffi transport error (connection reset, proxy error, etc.).
@@ -932,12 +946,7 @@ async def execute_fetch(request_dto: CurlCffiFetchRequest) -> CurlCffiFetchRespo
                 active_profile, request_dto.url, exc,
             )
             too_large = exc.code == CurlECode.FILESIZE_EXCEEDED
-            return CurlCffiFetchResponse(
-                html=None,
-                final_url=None,
-                status_code=502,
-                error=ERROR_TOO_LARGE if too_large else None,
-            )
+            return _no_answer(ERROR_TOO_LARGE if too_large else _in_curls_words(exc))
 
         except Exception as exc:
             # Unexpected — not a curl_cffi transport error. Full traceback warranted.
@@ -945,9 +954,7 @@ async def execute_fetch(request_dto: CurlCffiFetchRequest) -> CurlCffiFetchRespo
                 "fetch UNEXPECTED  profile=%-10s url=%s  error=%s",
                 active_profile, request_dto.url, exc,
             )
-            # Return 502 so the Java retry / circuit-breaker path fires — do not
-            # raise an HTTP exception here as that bypasses the Java retry engine.
-            return CurlCffiFetchResponse(html=None, final_url=None, status_code=502)
+            return _no_answer(f"{type(exc).__name__}: {exc}")
 
 
 # ── Profiles endpoint ─────────────────────────────────────────────────────────
