@@ -138,39 +138,13 @@ KEY FIX (Sec-Fetch quartet, v1.2.0):
   sending the other three is a partial set that real Chrome never produces.
   The full quartet is the only pattern a browser actually emits.
 
-NEW (fingerprint probe, v1.3.0):
-  A TLS/JA4 self-verification probe runs at startup and periodically
-  thereafter (default every 24 hours). For every supported profile it
-  fires one request to https://tls.peet.ws/api/all through the egress
-  proxy and logs the observed JA4, JA3 hash, and HTTP version at INFO.
-  If the request fails it logs at ERROR.
-
-  The probe is OBSERVATIONAL, not assertional. Expected JA4 values are
-  not hardcoded because they change with every curl_cffi release. The
-  intent is to surface "our fingerprint changed" in the journal so a
-  human can correlate a block-rate spike against a library upgrade rather
-  than hunting blind. The probe never prevents the sidecar from starting
-  or serving requests.
-
-  Configuration (environment variables):
-    SIDECAR_PROBE_PROXY_URL       — full DataImpulse proxy URL used for
-                                    probe requests (no session suffix;
-                                    anonymous sticky session per probe).
-                                    Omit to probe without proxy (direct).
-    SIDECAR_PROBE_INTERVAL_HOURS  — hours between periodic probe runs
-                                    (default 24; set to 0 to disable
-                                    periodic runs after startup).
-
-  Manual trigger: GET /api/v1/fingerprint-probe returns the most recent
-  probe result set without waiting for the next scheduled run.
-
 TLS extension order randomisation (v1.2.0, measured 2026-12-26):
   Every session sets tls_permute_extensions, which shuffles the ClientHello
   extensions on each handshake. Chrome does that, and its profiles do it
   without the option. Safari and Firefox keep one order, and so do their
   profiles, so there the option makes a handshake no browser sends. For
-  Firefox it also makes the padding extension come and go, so the probe shows
-  two JA4s for one profile. That is not a library change.
+  Firefox it also makes the padding extension come and go, so one profile has
+  two JA4s. That is not a library change.
 
   KEEP IT, and the two header oddities below, unless a paired test on the same
   proxy exits says otherwise. Matching the real browsers made things worse:
@@ -183,49 +157,14 @@ TLS extension order randomisation (v1.2.0, measured 2026-12-26):
   The header oddities: Safari gets Sec-Fetch-User, which no Safari sends
   (WebKit bug 247697), and curl_cffi recorded firefox153's headers from a
   script's request (Priority u=4, no Upgrade-Insecure-Requests).
-
-NEW (post-quantum key-share assertion, v1.4.0):
-  As of early 2026, Chrome, Firefox, and Safari send a hybrid post-quantum
-  key share (X25519MLKEM768, TLS supported_group 0x11EC / decimal 4588) by
-  default in every TLS 1.3 ClientHello. Akamai made PQ key exchange the
-  default for all origin connections on 2026-01-31; Cloudflare, Akamai, and
-  DataDome cross-reference key-share presence against the claimed browser
-  identity. A ClientHello claiming a current Chrome/Safari version while
-  omitting the PQ group has no matching "known-good" fingerprint in these
-  vendors' baselines and is scored before a single byte of HTTP traffic is
-  exchanged — this fires earlier than any header- or behaviour-based check.
-
-  Unlike JA4/JA3 drift, this is not merely observational: a missing PQ group
-  on a profile that is expected to carry one is an active, actionable signal
-  that the pinned curl-impersonate build is stale relative to the browser
-  version it claims to be. The existing fingerprint probe is extended to
-  assert PQ group presence per profile and log ERROR when absent, without
-  changing the probe's non-blocking nature — a failed assertion never
-  prevents the sidecar from starting or serving requests, same as every
-  other probe failure mode.
-
-  Detection method: tls.peet.ws/api/all returns the negotiated JA3 string at
-  tls.ja3. JA3 format is version,ciphers,extensions,supported_groups,
-  ec_point_formats (comma-separated); supported_groups is the 4th field,
-  hyphen-separated decimal values. Presence of "4588" in that field means the
-  ClientHello offered the X25519MLKEM768 hybrid group. Parsing the raw JA3
-  string (rather than assuming a specific nested-JSON shape for the TLS
-  extension list) is deliberate: the JA3-string field name and format are
-  documented and stable across peet.ws API versions, whereas the shape of any
-  more granular "extensions" object is not something this service should
-  depend on without direct confirmation.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from enum import Enum
-from urllib.parse import urlparse
 
 import uvicorn
 from curl_cffi import CurlECode, CurlOpt
@@ -374,53 +313,10 @@ async def lifespan(_: FastAPI):
         sorted(SUPPORTED_IMPERSONATE_PROFILES),
     )
 
-    # Launch the startup fingerprint probe as a background task so it does not
-    # block the server from accepting its first real request. The probe output
-    # lands in the journal within a few seconds of startup.
-    probe_task = asyncio.create_task(_run_fingerprint_probe())
-    # Schedule the periodic probe loop regardless of whether the startup probe
-    # has finished — the loop waits SIDECAR_PROBE_INTERVAL_HOURS before its
-    # first iteration, so there is no double-fire on startup.
-    loop_task = asyncio.create_task(_fingerprint_probe_loop())
-
     yield
-
-    # Cancel background tasks gracefully on shutdown.
-    for task in (probe_task, loop_task):
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
 
 
 app = FastAPI(title="curl-cffi-sidecar", version="1.5.0", lifespan=lifespan)
-
-# ── Fingerprint probe configuration ───────────────────────────────────────────
-
-# Full DataImpulse proxy URL for probe requests (no session suffix; the probe
-# uses a fresh one-off anonymous session per profile). Unset → direct (no proxy).
-_PROBE_PROXY_URL: str | None = os.environ.get("SIDECAR_PROBE_PROXY_URL") or None
-
-# Hours between periodic probe runs. 0 → disabled after startup.
-_PROBE_INTERVAL_HOURS: float = float(
-    os.environ.get("SIDECAR_PROBE_INTERVAL_HOURS", "24")
-)
-
-# Public endpoint used by the probe. Returns JSON with nested "tls" and
-# "http_version" keys — see _run_fingerprint_probe for field extraction.
-_PROBE_TARGET_URL: str = "https://tls.peet.ws/api/all"
-
-# Per-request timeout for probe fetches. Kept short because tls.peet.ws is
-# a lightweight JSON API; a long hang here would delay the startup log line.
-_PROBE_TIMEOUT_SECONDS: int = 15
-
-# TLS supported_group codepoint for the X25519MLKEM768 hybrid post-quantum key
-# exchange (0x11EC), expressed as JA3 renders it: decimal, in the 4th
-# comma-separated JA3 field (supported_groups / elliptic_curves). Chrome,
-# Firefox, and Safari all send this by default as of early 2026 — see the
-# v1.4.0 module docstring section for the detection rationale.
-_PQ_KEY_SHARE_GROUP_ID: str = "4588"
 
 # ── DTOs ──────────────────────────────────────────────────────────────────────
 
@@ -535,233 +431,6 @@ def _new_session(profile: str) -> AsyncSession:
             CurlOpt.REDIR_PROTOCOLS_STR: "http,https",
         },
     )
-
-
-# ── TLS/JA4 fingerprint probe ─────────────────────────────────────────────────
-
-@dataclass
-class ProfileProbeResult:
-    """
-    Observed fingerprint for one impersonation profile during a probe run.
-
-    All fields are populated on success. On failure only ``profile`` and
-    ``error`` are set; the fingerprint fields are empty strings and
-    ``pq_key_share_offered`` is ``False``.
-    """
-    profile:              str
-    ja4:                  str  = ""
-    ja3_hash:              str  = ""
-    http_version:          str  = ""
-    pq_key_share_offered:  bool = False
-    error:                str  = ""
-    timestamp:            str  = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
-    )
-
-
-# Most recent probe results, indexed by profile name. Initialised empty;
-# populated on first probe run. Exposed via GET /api/v1/fingerprint-probe.
-_last_probe_results: dict[str, ProfileProbeResult] = {}
-
-
-def _ja3_offers_pq_group(ja3: str) -> bool:
-    """
-    Determines whether a JA3 string's supported_groups field includes the
-    X25519MLKEM768 hybrid post-quantum group (decimal 4588 / hex 0x11EC).
-
-    JA3 format: ``version,ciphers,extensions,supported_groups,ec_point_formats``
-    (comma-separated top level; hyphen-separated within each field).
-    ``supported_groups`` is the 4th field. Presence of "4588" there means the
-    ClientHello offered the PQ hybrid key-share group.
-
-    Returns False (rather than raising) on any malformed or empty input, so a
-    parsing surprise degrades to "PQ not confirmed" — logged as an assertion
-    failure — instead of crashing the probe.
-    """
-    if not ja3:
-        return False
-    fields = ja3.split(",")
-    if len(fields) < 4:
-        return False
-    supported_groups = fields[3].split("-")
-    return _PQ_KEY_SHARE_GROUP_ID in supported_groups
-
-
-async def _probe_one_profile(
-    profile:   str,
-    proxy_url: str | None,
-) -> ProfileProbeResult:
-    """
-    Fires a single request to tls.peet.ws/api/all for the given profile and
-    returns the observed fingerprint fields, including whether the ClientHello
-    offered the post-quantum hybrid key-share group.
-
-    Uses a fresh one-off AsyncSession per call so each probe sees a clean TLS
-    handshake unreused by any real fetch.
-
-    The proxy is a raw DataImpulse base URL (no session suffix); each probe
-    request obtains its own residential exit via DataImpulse's default
-    round-robin allocation.
-    """
-    try:
-        proxies = (
-            {"https": proxy_url, "http": proxy_url}
-            if proxy_url
-            else None
-        )
-
-        async with AsyncSession(
-            impersonate=profile,
-            extra_fp={"tls_permute_extensions": True},
-        ) as session:
-            response = await session.get(
-                _PROBE_TARGET_URL,
-                proxies=proxies,
-                timeout=_PROBE_TIMEOUT_SECONDS,
-                allow_redirects=True,
-            )
-            response.raise_for_status()
-            data: dict = response.json()
-
-        tls_block    = data.get("tls", {})
-        ja4          = tls_block.get("ja4", "")
-        ja3_raw      = tls_block.get("ja3", "")
-        ja3_hash     = tls_block.get("ja3_hash", "")
-        http_version = data.get("http_version", "")
-        pq_offered   = _ja3_offers_pq_group(ja3_raw)
-
-        return ProfileProbeResult(
-            profile=profile,
-            ja4=ja4,
-            ja3_hash=ja3_hash,
-            http_version=http_version,
-            pq_key_share_offered=pq_offered,
-        )
-
-    except Exception as exc:
-        return ProfileProbeResult(profile=profile, error=str(exc))
-
-
-async def _run_fingerprint_probe() -> None:
-    """
-    Probes every supported profile against tls.peet.ws/api/all through the
-    egress proxy and logs the observed TLS fingerprint, including a
-    post-quantum key-share assertion.
-
-    The JA4/JA3 portion remains OBSERVATIONAL, not assertional — expected
-    values are not hardcoded because they change with each curl_cffi release.
-
-    The post-quantum key-share check IS assertional: every profile in
-    SUPPORTED_IMPERSONATE_PROFILES claims a browser version that, as of early
-    2026, sends the X25519MLKEM768 hybrid group by default. A profile missing
-    it is logged at ERROR as an actionable drift signal — the pinned
-    curl-impersonate build is stale relative to the browser version it claims
-    to impersonate. This still never blocks startup or serving; see the
-    v1.4.0 module docstring section.
-
-  On success logs INFO per profile:
-      [fingerprint-probe] chrome146 | JA4: t13d... | JA3: aa56... | HTTP/2 | PQ: yes
-
-  On missing PQ key share logs ERROR per profile (in addition to the INFO line):
-      [fingerprint-probe] chrome146 | PQ KEY SHARE MISSING — ClientHello did not
-      offer X25519MLKEM768 (group 4588). Fingerprint may be stale relative to
-      the claimed browser version; expect vendor-side scoring as an
-      unrecognised/inconsistent fingerprint on PQ-enforcing targets (Akamai,
-      Cloudflare Bot Management).
-
-    On request failure logs ERROR per profile:
-        [fingerprint-probe] chrome146 | ERROR: <reason>
-
-    Never raises — all exceptions are caught so a probe failure cannot
-    affect normal fetch availability.
-    """
-    profiles = sorted(SUPPORTED_IMPERSONATE_PROFILES)
-    proxy_display = (
-        urlparse(_PROBE_PROXY_URL).hostname if _PROBE_PROXY_URL else "direct"
-    )
-    log.info(
-        "[fingerprint-probe] starting run — %d profile(s), proxy: %s",
-        len(profiles),
-        proxy_display,
-    )
-
-    results = await asyncio.gather(
-        *[_probe_one_profile(p, _PROBE_PROXY_URL) for p in profiles],
-        return_exceptions=False,
-    )
-
-    for result in results:
-        _last_probe_results[result.profile] = result
-        if result.error:
-            log.error(
-                "[fingerprint-probe] %-12s | ERROR: %s",
-                result.profile,
-                result.error,
-            )
-            continue
-
-        log.info(
-            "[fingerprint-probe] %-12s | JA4: %s | JA3: %s | %s | PQ: %s",
-            result.profile,
-            result.ja4      or "(absent)",
-            result.ja3_hash or "(absent)",
-            result.http_version or "(unknown)",
-            "yes" if result.pq_key_share_offered else "no",
-        )
-
-        if not result.pq_key_share_offered:
-            log.error(
-                "[fingerprint-probe] %-12s | PQ KEY SHARE MISSING — ClientHello did not "
-                "offer X25519MLKEM768 (group %s). Fingerprint may be stale relative to "
-                "the claimed browser version; expect vendor-side scoring as an "
-                "unrecognised/inconsistent fingerprint on PQ-enforcing targets "
-                "(Akamai, Cloudflare Bot Management). Check for a newer curl-impersonate "
-                "build that includes this profile's post-quantum ClientHello.",
-                result.profile,
-                _PQ_KEY_SHARE_GROUP_ID,
-            )
-
-    errors     = sum(1 for r in results if r.error)
-    missing_pq = sum(1 for r in results if not r.error and not r.pq_key_share_offered)
-    log.info(
-        "[fingerprint-probe] run complete — %d/%d profiles succeeded, "
-        "%d/%d succeeded profile(s) missing PQ key share",
-        len(results) - errors,
-        len(results),
-        missing_pq,
-        len(results) - errors,
-    )
-
-
-async def _fingerprint_probe_loop() -> None:
-    """
-    Background task that runs _run_fingerprint_probe periodically.
-
-    Skips periodic runs when SIDECAR_PROBE_INTERVAL_HOURS is 0.
-    The startup run is launched separately in lifespan so this loop
-    only handles subsequent scheduled runs.
-    """
-    if _PROBE_INTERVAL_HOURS <= 0:
-        log.info("[fingerprint-probe] periodic runs disabled (interval=0).")
-        return
-
-    interval_seconds = _PROBE_INTERVAL_HOURS * 3600
-    log.info(
-        "[fingerprint-probe] periodic probe scheduled every %.1f hour(s).",
-        _PROBE_INTERVAL_HOURS,
-    )
-
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await _run_fingerprint_probe()
-        except Exception as exc:
-            # Should never reach here — _run_fingerprint_probe catches its own
-            # exceptions. Belt-and-suspenders so the loop never dies silently.
-            log.error(
-                "[fingerprint-probe] unhandled exception in periodic run: %s", exc
-            )
-
 
 
 def build_contextual_headers(locale: str, hint: ReferrerHint) -> dict[str, str]:
@@ -971,55 +640,6 @@ async def get_profiles() -> dict[str, list[str]]:
     ground truth rather than a hand-maintained constant that can drift.
     """
     return {"profiles": sorted(SUPPORTED_IMPERSONATE_PROFILES)}
-
-
-# ── Fingerprint probe endpoint ────────────────────────────────────────────────
-
-@app.get("/api/v1/fingerprint-probe")
-async def get_fingerprint_probe(run: bool = False) -> dict:
-    """
-    Returns the most recent fingerprint probe results for all supported profiles,
-    including the post-quantum key-share assertion.
-
-    Optional query parameter:
-      ?run=true  — triggers a fresh probe run synchronously and returns the
-                   new results. Useful for post-deploy verification without
-                   waiting for the next scheduled run or reading the journal.
-                   The probe runs in the foreground; expect a response time of
-                   ~(num_profiles × _PROBE_TIMEOUT_SECONDS) in the worst case.
-
-    When called without ?run=true, returns the last cached results immediately.
-    If no probe has completed yet (sidecar just started), returns an empty dict.
-
-    Example response:
-      {
-        "chrome146": {
-          "profile": "chrome146",
-          "ja4": "t13d1516h2_...",
-          "ja3_hash": "aa56c057...",
-          "http_version": "h2",
-          "pq_key_share_offered": true,
-          "error": "",
-          "timestamp": "2026-06-27T10:00:00+00:00"
-        },
-        ...
-      }
-    """
-    if run:
-        await _run_fingerprint_probe()
-
-    return {
-        profile: {
-            "profile":              result.profile,
-            "ja4":                  result.ja4,
-            "ja3_hash":             result.ja3_hash,
-            "http_version":         result.http_version,
-            "pq_key_share_offered": result.pq_key_share_offered,
-            "error":                result.error,
-            "timestamp":            result.timestamp,
-        }
-        for profile, result in _last_probe_results.items()
-    }
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
