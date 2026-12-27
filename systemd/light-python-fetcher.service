@@ -1,0 +1,43 @@
+# Installed at /etc/systemd/system/light-python-fetcher.service on the prod host. Nearly every fetch
+# news-scraper makes goes through it (its FETCHERS.md is the runbook). Install or update:
+#
+#   scp systemd/light-python-fetcher.service hetzner-news:light-python-fetcher.service
+#   ssh -t hetzner-news 'sudo install -m 0644 ~/light-python-fetcher.service /etc/systemd/system/ && sudo systemctl daemon-reload && rm ~/light-python-fetcher.service'
+#
+# A changed setting takes effect at the next restart: XX:15-XX:55, never during a news-scraper deploy.
+#
+# Limits, against what it used from 2026-12-13 to 2026-12-27: 231 MB at the peak, 6 tasks.
+# --host is a security boundary: the service has no authentication and fetches any URL it is given.
+
+[Unit]
+Description=Light Python Fetcher (curl_cffi)
+After=network.target
+
+[Service]
+Type=exec
+User=renx
+Group=renx
+WorkingDirectory=/srv/mostreadnews/light-python-fetcher
+
+# Prevent privilege escalation & isolate filesystem namespaces
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+MemoryMax=512M
+TasksMax=64
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=light-python-fetcher
+
+ExecStart=/srv/mostreadnews/light-python-fetcher/.venv/bin/uvicorn main:app \
+     --host 127.0.0.1 \
+     --port 8082 \
+     --workers 2
+
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
