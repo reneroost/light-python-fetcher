@@ -19,9 +19,14 @@ User=renx
 Group=renx
 WorkingDirectory=/srv/mostreadnews/light-python-fetcher
 
-# Prevent privilege escalation & isolate filesystem namespaces
+# Pages of about 50 publishers are unpacked here, as renx, who owns the database owner's password. The
+# reason for each line is in news-infra's README, "The scraper's sandbox". The sidecar can write only to
+# a private /tmp: code that writes anywhere else needs a StateDirectory first.
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateUsers=yes
+ProtectHome=yes
+ProtectSystem=strict
 
 MemoryMax=512M
 TasksMax=64
