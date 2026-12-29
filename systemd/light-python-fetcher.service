@@ -1,8 +1,8 @@
 # Installed at /etc/systemd/system/light-python-fetcher.service on the prod host. Nearly every fetch
 # news-scraper makes goes through it (its FETCHERS.md is the runbook). Install or update:
 #
-#   scp systemd/light-python-fetcher.service hetzner-news:light-python-fetcher.service
-#   ssh -t hetzner-news 'sudo install -m 0644 ~/light-python-fetcher.service /etc/systemd/system/ && sudo systemctl daemon-reload && rm ~/light-python-fetcher.service'
+#   scp systemd/light-python-fetcher.service news-prod:light-python-fetcher.service
+#   ssh -t news-prod 'sudo install -m 0644 ~/light-python-fetcher.service /etc/systemd/system/ && sudo systemctl daemon-reload && rm ~/light-python-fetcher.service'
 #
 # A changed setting takes effect at the next restart: XX:15-XX:55, never during a news-scraper deploy.
 #
@@ -15,12 +15,12 @@ After=network.target
 
 [Service]
 Type=exec
-User=renx
-Group=renx
+User=rene
+Group=rene
 WorkingDirectory=/srv/mostreadnews/light-python-fetcher
 
-# Pages of about 50 publishers are unpacked here, as renx, who owns the database owner's password. The
-# reason for each line is in news-infra's README, "The scraper's sandbox". The sidecar can write only to
+# Pages of about 50 publishers are unpacked here, as rene, who has SSH keys and owns the services' files.
+# The reason for each line is in news-infra's docs/units.md, "The sandboxes". The sidecar can write only to
 # a private /tmp: code that writes anywhere else needs a StateDirectory first.
 NoNewPrivileges=yes
 PrivateTmp=yes
