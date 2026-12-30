@@ -4,9 +4,10 @@
 #   scp systemd/light-python-fetcher.service news-prod:light-python-fetcher.service
 #   ssh -t news-prod 'sudo install -m 0644 ~/light-python-fetcher.service /etc/systemd/system/ && sudo systemctl daemon-reload && rm ~/light-python-fetcher.service'
 #
-# A changed setting takes effect at the next restart: XX:15-XX:55, never during a news-scraper deploy.
+# A changed setting takes effect at the next restart: XX:10-XX:55, never during a news-scraper deploy.
 #
-# Limits, against what it used from 2026-12-13 to 2026-12-27: 231 MB at the peak, 6 tasks.
+# Limits, against what it used from 2026-12-13 to 2026-12-27: 231 MB at the peak, 6 tasks. Three pages of the largest
+# size at once, news-scraper's most, took 295 MB.
 # --host is a security boundary: the service has no authentication and fetches any URL it is given.
 
 [Unit]
@@ -28,7 +29,7 @@ PrivateUsers=yes
 ProtectHome=yes
 ProtectSystem=strict
 
-MemoryMax=512M
+MemoryMax=384M
 TasksMax=64
 
 StandardOutput=journal
